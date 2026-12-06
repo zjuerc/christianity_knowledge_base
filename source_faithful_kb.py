@@ -8,12 +8,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pdfplumber
 from pypdf import PdfReader
 
 import kb_common as legacy
 import page_locations
+import ocr_input
 
 
 WORKSPACE = legacy.WORKSPACE
@@ -1259,6 +1261,11 @@ def source_span_for_segment(segment, reader_start, reader_end, page_start=0):
         "page_reader_char_start": page_start,
         "page_reader_char_end": page_start + max(0, reader_end - reader_start),
         "raw_page_text_sha256": segment.get("raw_page_text_sha256"),
+        "extraction_method": segment.get("extraction_method"),
+        "source_format": segment.get("source_format", "pdf"),
+        "pdf_page_number": segment.get("pdf_page_number", segment["page_number"]),
+        "native_locator": segment.get("native_locator"),
+        "ocr_provenance": segment.get("ocr_provenance"),
     }
 
 
@@ -1298,6 +1305,9 @@ def evidence_row_from_parts(
         "reader_text": text,
         "text_role": text_role,
         "source_spans": spans,
+        "source_format": group.get("source_format", "pdf"),
+        "pdf_page_number": first_page if group.get("source_format", "pdf") == "pdf" else None,
+        "native_locator": group.get("native_locator"),
         "footnote_refs": footnote_refs,
         "printed_page_number": printed_page_numbers[0] if printed_page_numbers else None,
         "printed_page_numbers": printed_page_numbers,
@@ -1307,6 +1317,8 @@ def evidence_row_from_parts(
         "classification_confidence": classification_confidence,
         "classification_reasons": sorted(set(classification_reasons or [])),
         "text_status": (
+            "reader_clean_ocr_or_mixed_" + text_role + "_text"
+            if any(span.get("ocr_provenance") for span in spans) else
             "reader_clean_pdfplumber_body_text"
             if text_role == TEXT_ROLE_BODY
             else "reader_clean_pdfplumber_footnote_text"
@@ -1562,6 +1574,28 @@ def package_paths(source_id):
     }
 
 
+def require_cached_packages(source_ids):
+    """Reject incomplete maintenance inputs before changing any registry/package."""
+    source_ids = list(source_ids)
+    if not source_ids:
+        raise RuntimeError("Maintenance requires complete validated source-audit caches; no active sources were found.")
+    missing = []
+    invalid = []
+    for source_id in source_ids:
+        paths = package_paths(source_id)
+        if any(not path.is_file() for name, path in paths.items() if name != "base"):
+            missing.append(source_id)
+        elif read_json(paths["validation"], {}).get("status") != "pass":
+            invalid.append(source_id)
+    if missing or invalid:
+        raise RuntimeError(
+            "Maintenance requires complete validated source-audit caches; no data changed. "
+            f"Missing: {', '.join(missing[:8]) or 'none'} ({len(missing)}); "
+            f"invalid: {', '.join(invalid[:8]) or 'none'} ({len(invalid)}). "
+            "Restore the required caches separately; this command will not rebuild PDFs."
+        )
+
+
 def package_reusable(source_id, signature):
     paths = package_paths(source_id)
     metadata = read_json(paths["metadata"], {})
@@ -1735,23 +1769,38 @@ def validate_package(package):
     }
 
 
-def process_pdf(path, pdf_sha256=None):
+def process_pdf(path, pdf_sha256=None, ocr_pages=None):
+    path = Path(path)
+    ocr_pages = ocr_pages or {}
+    source_format = "pdf" if path.suffix.lower() == ".pdf" else "image"
+    if source_format == "image" and set(ocr_pages) != {1}:
+        raise ValueError("Standalone images require Workbench OCR input for source unit 1.")
     source_id = legacy.source_id_for(path)
-    reader = PdfReader(path)
+    reader = PdfReader(path) if source_format == "pdf" else SimpleNamespace(metadata=None, outline=[], pages=[None])
+    if any(type(n) is not int or not 1 <= n <= len(reader.pages) for n in ocr_pages):
+        raise ValueError("OCR page outside source range.")
     raw_outline = flatten_outline(reader.outline, reader)
     page_rows = []
     page_blocks = []
     extraction_errors = {}
     layout_errors = {}
+    plumber_pdf = None
+    layout_context = {}
     try:
-        plumber_pdf = pdfplumber.open(path)
-        layout_context = build_layout_context(plumber_pdf)
-        layout_errors.update(layout_context.get("layout_errors", {}))
+        if source_format == "pdf" and len(ocr_pages) < len(reader.pages):
+            plumber_pdf = pdfplumber.open(path)
+            layout_context = build_layout_context(plumber_pdf)
+            layout_errors.update(layout_context.get("layout_errors", {}))
     except Exception as exc:
         plumber_pdf = None
         layout_context = {}
         layout_errors[0] = f"pdfplumber_open_error:{type(exc).__name__}"
     for page_number, page in enumerate(reader.pages, start=1):
+        if page_number in ocr_pages:
+            converted, blocks = ocr_input.materialize_page(ocr_pages[page_number], source_id)
+            page_rows.append(converted)
+            page_blocks.extend(blocks)
+            continue
         extracted = safe_extract_page(page)
         if isinstance(extracted, tuple):
             original_text, error = extracted
@@ -1843,6 +1892,9 @@ def process_pdf(path, pdf_sha256=None):
                 "page_id": page_id,
                 "source_id": source_id,
                 "page_number": page_number,
+                "source_format": "pdf",
+                "pdf_page_number": page_number,
+                "native_locator": {"kind": "pdf", "page": page_number},
                 "extraction_method": "pypdf_embedded_text+pdfplumber_layout",
                 "extraction_quality_status": status,
                 "ocr_used": False,
@@ -1940,7 +1992,7 @@ def process_pdf(path, pdf_sha256=None):
                 "content_role_basis": role_basis,
             }
         )
-        page_footnote_refs = parse_footnote_refs(page.get("footnote_text", ""))
+        page_footnote_refs = page.get("footnote_refs", parse_footnote_refs(page.get("footnote_text", "")))
         page["footnote_refs"] = page_footnote_refs
         for text_role, text_field in (
             (TEXT_ROLE_BODY, "reader_text"),
@@ -1964,6 +2016,11 @@ def process_pdf(path, pdf_sha256=None):
                     "line_start": min((block["line_start"] for block in role_blocks if block.get("line_start") is not None), default=None),
                     "line_end": max((block["line_end"] for block in role_blocks if block.get("line_end") is not None), default=None),
                     "raw_page_text_sha256": page["original_text_sha256"],
+                    "extraction_method": page["extraction_method"],
+                    "source_format": page.get("source_format", "pdf"),
+                    "pdf_page_number": page.get("pdf_page_number"),
+                    "native_locator": page.get("native_locator"),
+                    "ocr_provenance": page.get("ocr_provenance"),
                     "printed_page_number": page.get("printed_page_number"),
                     "footnote_refs": page_footnote_refs if text_role == TEXT_ROLE_BODY else [],
                     "cleaning_operations": [
@@ -2045,6 +2102,9 @@ def process_pdf(path, pdf_sha256=None):
         "schema_version": SCHEMA_VERSION,
         "collection": legacy.infer_collection(path),
         "pdf_file": portable_path(path),
+        "source_file": portable_path(path),
+        "source_format": source_format,
+        "native_locator": {"kind": source_format, "file": portable_path(path)},
         "display_title": title,
         "title_basis": title_basis,
         "catalog_folder_hint": path.parent.name,
@@ -2056,7 +2116,9 @@ def process_pdf(path, pdf_sha256=None):
         "page_count": len(page_rows),
         "pdf_sha256": pdf_sha256 or sha256_file(path),
         "size_bytes": path.stat().st_size,
-        "extraction_engine": "pypdf+pdfplumber",
+        "extraction_engine": ("lightonocr_workbench" if len(ocr_pages) == len(page_rows)
+                              else "pypdf+pdfplumber+lightonocr_workbench" if ocr_pages else "pypdf+pdfplumber"),
+        "ocr_page_count": len(ocr_pages),
         "extracted_text_pages": sum(1 for row in page_rows if row["original_text"].strip()),
         "extracted_word_count": sum(row["word_count"] for row in page_rows),
         "extracted_character_count": sum(row["character_count"] for row in page_rows),
@@ -2229,7 +2291,7 @@ def registry_row(lookup_form, registered_forms):
 
 def derive_term_registry_from_packages(active_source_ids=None, compare_existing_catalog=False):
     active_source_ids = active_source_ids or [
-        legacy.source_id_for(path) for path in legacy.pdf_paths()
+        legacy.source_id_for(path) for path in source_paths()
     ]
     forms_by_lookup = defaultdict(dict)
     for source_id in active_source_ids:
@@ -2303,7 +2365,7 @@ def derive_term_registry_from_packages(active_source_ids=None, compare_existing_
 
 
 def initialize_term_registry_from_packages():
-    rows = derive_term_registry_from_packages()
+    rows = derive_term_registry_from_packages(maintenance_source_ids())
     write_jsonl(TERM_REGISTRY_SOURCE_PATH, rows)
     configure_term_registry(rows)
     return {
@@ -2320,6 +2382,7 @@ def initialize_term_registry_from_packages():
 
 
 def refresh_term_registry_from_clean_packages(active_source_ids):
+    require_cached_packages(active_source_ids)
     before_hash = TERM_REGISTRY_SHA256
     rows = derive_term_registry_from_packages(active_source_ids)
     configure_term_registry(rows)
@@ -2383,7 +2446,7 @@ def find_source_attestations(literal_terms, active_source_ids=None):
         candidate_buckets[tokens[0]].append((candidate, lowered))
     found = {}
     active_source_ids = active_source_ids or [
-        legacy.source_id_for(path) for path in legacy.pdf_paths()
+        legacy.source_id_for(path) for path in source_paths()
     ]
     for source_id in active_source_ids:
         if len(found) == len(candidates):
@@ -2435,6 +2498,7 @@ def find_source_attestations(literal_terms, active_source_ids=None):
 
 
 def register_source_attested_terms(literal_terms):
+    active_source_ids = maintenance_source_ids()
     if not REGISTERED_TERM_ROWS:
         raise RuntimeError(
             "Cannot add a term to an empty registry; run --initialize-term-registry first"
@@ -2444,7 +2508,7 @@ def register_source_attested_terms(literal_terms):
         len(row["registered_forms"]) for row in REGISTERED_TERM_ROWS
     )
     before_hash = TERM_REGISTRY_SHA256
-    attestations = find_source_attestations(literal_terms)
+    attestations = find_source_attestations(literal_terms, active_source_ids)
     rows_by_lookup = {
         row["lookup_form"]: {
             **row,
@@ -2650,8 +2714,35 @@ def old_redirect_rows(page_to_evidence, prior_evidence_scopes=None):
     return sorted(rows, key=lambda row: row["old_id"])
 
 
-def source_signature(path):
-    return {"pdf_file": portable_path(path), "size_bytes": path.stat().st_size, "pdf_sha256": sha256_file(path)}
+def registered_ocr():
+    return ocr_input.load_registered(legacy.RAW_DOCUMENTS_DIR, OUT_DIR / "_ocr_inputs")
+
+
+def source_paths(registered=None):
+    registered = registered_ocr() if registered is None else registered
+    paths = sorted(set(legacy.pdf_paths()) | set(registered))
+    ids = [legacy.source_id_for(path) for path in paths]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate KB source identities; rename conflicting source files.")
+    return paths
+
+
+def maintenance_source_ids():
+    source_ids = [legacy.source_id_for(path) for path in source_paths()]
+    require_cached_packages(source_ids)
+    installed = {row["source_id"] for row in legacy.source_registry_rows(OUT_DIR)
+                 if row.get("registry_status", "active") == "active"}
+    missing = sorted(installed.difference(source_ids))
+    if missing:
+        raise RuntimeError("Maintenance input is missing installed originals; no data changed: " + ", ".join(missing[:8]))
+    return source_ids
+
+
+def source_signature(path, ocr_bundle=None):
+    signature = {"pdf_file": portable_path(path), "size_bytes": path.stat().st_size, "pdf_sha256": sha256_file(path)}
+    if ocr_bundle:
+        signature["ocr_input_sha256"] = ocr_input.signature(ocr_bundle)
+    return signature
 
 
 def audit_paths(run_date):
@@ -2723,7 +2814,7 @@ def append_audit_entry(paths, entry):
     lines = [
         f"## {entry['source_id']} - {entry['display_title']}",
         "",
-        f"PDF: `{entry['pdf_file']}`",
+        f"Source: `{entry['pdf_file']}`",
         f"Package status: `{entry['package_status']}`",
         "",
         *before_lines,
@@ -2743,7 +2834,9 @@ def append_audit_entry(paths, entry):
         "- Independent packages make future additions and affected global rebuilds deterministic.",
         "",
         "How To Manually Verify:",
-        f"- Open `{entry['pdf_file']}` at PDF page {sample.get('page_number', 1)}.",
+        (f"- Open `{entry['pdf_file']}` as a standalone image."
+         if entry.get("source_format") == "image" else
+         f"- Open `{entry['pdf_file']}` at PDF page {sample.get('page_number', 1)}."),
         f"- Find `{sample.get('evidence_id', '')}` in `_source_cache/{entry['source_id']}/evidence.jsonl`.",
         "- Compare `reader_text` with the visible PDF body text, then inspect `page_blocks.jsonl` for footnotes, headers, printed page numbers, and hidden/off-page text.",
         f"- Suggested rendered sample pages: {', '.join(str(value) for value in entry['visual_sample_pages']) or 'none'}.",
@@ -2755,7 +2848,7 @@ def append_audit_entry(paths, entry):
 
 def source_csv(rows):
     fields = [
-        "source_id", "collection", "pdf_file", "display_title", "title_basis",
+        "source_id", "collection", "pdf_file", "source_file", "source_format", "display_title", "title_basis",
         "source_author", "source_author_basis", "page_count", "pdf_sha256",
         "size_bytes", "extraction_engine", "extracted_text_pages", "extracted_word_count",
         "extracted_character_count", "reader_text_pages", "reader_word_count",
@@ -2825,6 +2918,9 @@ def assemble_bundle(active_source_ids, previous_registry=None):
                 "source_id": source_id,
                 "pdf_file": source["pdf_file"],
                 "pdf_sha256": source["pdf_sha256"],
+                "source_format": source.get("source_format", "pdf"),
+                "source_file": source.get("source_file", source["pdf_file"]),
+                "native_locator": source.get("native_locator"),
                 "schema_version": SCHEMA_VERSION,
                 "builder_version": BUILDER_VERSION,
                 "term_registry_sha256": TERM_REGISTRY_SHA256,
@@ -3081,6 +3177,9 @@ def assemble_bundle(active_source_ids, previous_registry=None):
                 "pdf_sha256": source["pdf_sha256"],
                 "display_title": source["display_title"],
                 "registry_status": "active",
+                "source_format": source.get("source_format", "pdf"),
+                "source_file": source.get("source_file", source["pdf_file"]),
+                "native_locator": source.get("native_locator"),
                 "schema_version": SCHEMA_VERSION,
                 "last_verified_date": date.today().isoformat(),
             }
@@ -3099,7 +3198,9 @@ def assemble_bundle(active_source_ids, previous_registry=None):
         "generated_at": now_iso(),
         "workspace": ".",
         "source_policy": {
-            "supplied_pdfs_only": True,
+            "supplied_pdfs_only": all(source.get("source_format", "pdf") == "pdf" for source in source_rows),
+            "supplied_sources_only": True,
+            "machine_ocr_pages": sum(source.get("ocr_page_count", 0) for source in source_rows),
             "external_knowledge_used": False,
             "generated_theological_conclusions": False,
             "unknown_preferred_over_inference": True,
@@ -3155,7 +3256,7 @@ Term registry SHA-256: `{manifest['term_registry_sha256']}`
 
 ## Authority Boundary
 
-This knowledge base is derived only from the supplied PDF files. It stores reader-clean evidence, role-classified PDF page blocks, raw page hashes, explicit printed work attribution, mentioned-author references, literal term occurrences, explicit printed Scripture references, and mechanical cross-book concordances. It contains no generated theological conclusion, inferred author position, inferred doctrinal agreement, or external enrichment.
+This knowledge base is derived from supplied PDFs and explicitly imported standalone OCR images. It stores reader-clean evidence, role-classified source blocks, raw page-text hashes, explicit printed work attribution, mentioned-author references, literal term occurrences, explicit printed Scripture references, and mechanical cross-book concordances. OCR-derived pages retain machine provenance and quality warnings; they are not human-verified transcriptions. Images use image locators with no PDF page claim. It contains no generated theological conclusion, inferred author position, inferred doctrinal agreement, or external enrichment.
 
 `Unknown` and `unresolved` are intentional whenever the supplied PDF does not provide explicit evidence.
 
@@ -3248,7 +3349,7 @@ def validate_global_bundle(manifest, active_source_ids):
     errors.extend(page_locations.validate_extension(OUT_DIR, manifest))
     source_ids = set(active_source_ids)
     all_supplied_source_ids = {
-        legacy.source_id_for(path) for path in legacy.pdf_paths()
+        legacy.source_id_for(path) for path in source_paths()
     }
     full_bundle = source_ids == all_supplied_source_ids
     evidence_ids = set()
@@ -3362,7 +3463,8 @@ def validate_global_bundle(manifest, active_source_ids):
 
     source_registry = {
         row["source_id"]: row
-        for row in iter_jsonl(OUT_DIR / "christian_kb_source_registry.jsonl")
+        for name in manifest["files"]["source_registry"]
+        for row in iter_jsonl(OUT_DIR / name)
         if row.get("registry_status") == "active"
     }
     for evidence_id, requests in attestation_requests.items():
@@ -3502,9 +3604,10 @@ def validate_global_bundle(manifest, active_source_ids):
 
 
 def build(force_rescan=False, validate_only=False):
+    registered = registered_ocr()
     run_date = date.today().isoformat()
     paths = audit_paths(run_date)
-    pdf_paths = legacy.pdf_paths()
+    pdf_paths = source_paths(registered)
     active_source_ids = [legacy.source_id_for(path) for path in pdf_paths]
     if validate_only:
         manifest = read_json(OUT_DIR / "christian_kb_manifest.json", {})
@@ -3515,7 +3618,7 @@ def build(force_rescan=False, validate_only=False):
         return manifest
 
     baseline = legacy_snapshot()
-    previous_registry = list(iter_jsonl(OUT_DIR / "christian_kb_source_registry.jsonl"))
+    previous_registry = list(legacy.source_registry_rows(OUT_DIR))
     start_audit(paths, baseline)
     legacy_stats = baseline.get("source_stats", {})
     term_seen = defaultdict(set)
@@ -3527,13 +3630,15 @@ def build(force_rescan=False, validate_only=False):
     for index, path in enumerate(pdf_paths, start=1):
         source_id = legacy.source_id_for(path)
         print(f"[{index}/{len(pdf_paths)}] source-faithful verification {source_id}", flush=True)
-        signature = source_signature(path)
+        ocr_bundle = registered.get(path)
+        signature = source_signature(path, ocr_bundle)
         if not force_rescan and package_reusable(source_id, signature):
             package = load_package(source_id)
             reused += 1
             package_status = "reused_validated_package"
         else:
-            package = process_pdf(path, signature["pdf_sha256"])
+            package = process_pdf(path, signature["pdf_sha256"],
+                                  {p["page_number"]: p for p in ocr_bundle["pages"]} if ocr_bundle else None)
             if package["validation"]["status"] != "pass":
                 raise RuntimeError(f"Package validation failed for {source_id}: {package['validation']['errors'][:5]}")
             save_package(package, signature)
@@ -3557,6 +3662,7 @@ def build(force_rescan=False, validate_only=False):
         entry = {
             "source_id": source_id,
             "pdf_file": package["source"]["pdf_file"],
+            "source_format": package["source"].get("source_format", "pdf"),
             "display_title": package["source"]["display_title"],
             "package_status": package_status,
             "before": legacy_stats.get(source_id, {}),
@@ -3598,8 +3704,8 @@ def build(force_rescan=False, validate_only=False):
     write_json(paths["summary"], summary)
     with paths["report"].open("a", encoding="utf-8", newline="\n") as stream:
         stream.write("\n## Final Result\n\n")
-        stream.write(f"- PDFs verified book by book: {len(active_source_ids)}\n")
-        stream.write(f"- PDFs reread: {processed}; validated packages reused: {reused}\n")
+        stream.write(f"- Sources verified: {len(active_source_ids)}\n")
+        stream.write(f"- Sources processed: {processed}; validated packages reused: {reused}\n")
         stream.write(f"- Clean term registry SHA-256: `{registry_refresh['term_registry_sha256']}`\n")
         stream.write(f"- Primary evidence chunks: {manifest['counts'].get('evidence_primary', 0)}\n")
         stream.write(f"- Extended evidence chunks: {manifest['counts'].get('evidence_extended', 0)}\n")
@@ -3752,14 +3858,13 @@ def refresh_package_attributions(package):
 
 def refresh_attribution_packages_and_reassemble(selected_source_ids=None):
     run_date = date.today().isoformat()
+    active_source_ids = maintenance_source_ids()
     paths = audit_paths(run_date)
-    pdf_paths = legacy.pdf_paths()
-    active_source_ids = [legacy.source_id_for(path) for path in pdf_paths]
     selected_source_ids = set(selected_source_ids or active_source_ids)
     unknown_source_ids = sorted(selected_source_ids - set(active_source_ids))
     if unknown_source_ids:
         raise RuntimeError("Unknown source id(s): " + ", ".join(unknown_source_ids))
-    previous_registry = list(iter_jsonl(OUT_DIR / "christian_kb_source_registry.jsonl"))
+    previous_registry = list(legacy.source_registry_rows(OUT_DIR))
 
     selected = [source_id for source_id in active_source_ids if source_id in selected_source_ids]
     for index, source_id in enumerate(selected, start=1):
@@ -3811,10 +3916,9 @@ def refresh_attribution_packages_and_reassemble(selected_source_ids=None):
 
 def compact_existing_packages_and_reassemble(registry_migration=None):
     run_date = date.today().isoformat()
+    active_source_ids = maintenance_source_ids()
     paths = audit_paths(run_date)
-    pdf_paths = legacy.pdf_paths()
-    active_source_ids = [legacy.source_id_for(path) for path in pdf_paths]
-    previous_registry = list(iter_jsonl(OUT_DIR / "christian_kb_source_registry.jsonl"))
+    previous_registry = list(legacy.source_registry_rows(OUT_DIR))
 
     for index, source_id in enumerate(active_source_ids, start=1):
         print(f"[{index}/{len(active_source_ids)}] compacting validated package {source_id}", flush=True)
@@ -3886,12 +3990,9 @@ def compact_existing_packages_and_reassemble(registry_migration=None):
 
 def reindex_term_packages_and_reassemble(registration_result=None):
     run_date = date.today().isoformat()
+    active_source_ids = maintenance_source_ids()
     paths = audit_paths(run_date)
-    pdf_paths = legacy.pdf_paths()
-    active_source_ids = [legacy.source_id_for(path) for path in pdf_paths]
-    previous_source_registry = list(
-        iter_jsonl(OUT_DIR / "christian_kb_source_registry.jsonl")
-    )
+    previous_source_registry = list(legacy.source_registry_rows(OUT_DIR))
     before_manifest = read_json(OUT_DIR / "christian_kb_manifest.json", {})
 
     for index, source_id in enumerate(active_source_ids, start=1):
@@ -3951,7 +4052,11 @@ def reindex_term_packages_and_reassemble(registration_result=None):
 
 
 def cli():
-    parser = argparse.ArgumentParser(description="Build a source-faithful theology knowledge base from supplied PDFs.")
+    parser = argparse.ArgumentParser(description="Build a source-faithful theology KB from PDFs and registered OCR images.")
+    parser.add_argument("--ocr-input", action="append", default=[], metavar="MANIFEST_JSON",
+                        help="Import a Workbench kb_builder/manifest.json; repeat for multiple runs. Remembers imported OCR for future builds.")
+    parser.add_argument("--check-ocr-input", action="store_true",
+                        help="Validate supplied/registered OCR without importing or rebuilding anything.")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--force-rescan", action="store_true", help="Reread every PDF instead of reusing validated source packages.")
     actions.add_argument("--validate-only", action="store_true", help="Validate the current generated bundle without rebuilding it.")
@@ -3995,6 +4100,19 @@ def cli():
         help="Source id to refresh with --refresh-attributions; may be repeated. Defaults to all active sources.",
     )
     args = parser.parse_args()
+    if args.ocr_input or args.check_ocr_input:
+        other_action = (args.force_rescan or args.validate_only or args.compact_existing or
+                        args.initialize_term_registry or args.register_term or args.register_terms_file or
+                        args.reindex_terms or args.refresh_attributions or args.refresh_attribution_source)
+        if other_action:
+            parser.error("Use OCR import/check separately from maintenance actions.")
+        inputs = ocr_input.prepare_inputs(args.ocr_input, legacy.RAW_DOCUMENTS_DIR,
+                                         OUT_DIR / "_ocr_inputs", persist=not args.check_ocr_input)
+        if args.check_ocr_input:
+            print(json_dumps({"status": "pass", "sources": len(inputs),
+                              "ocr_pages": sum(len(bundle["pages"]) for bundle in inputs.values()),
+                              "imported": False, "rebuilt": False}, pretty=True))
+            return
     if args.initialize_term_registry:
         migration = initialize_term_registry_from_packages()
         compact_existing_packages_and_reassemble(registry_migration=migration)

@@ -22,7 +22,7 @@ SUPPORT_FILES = {
 }
 RELEASE_README = "KB_RELEASE_README.md"
 EXCLUDED = [
-    "_source_cache/", "_pagination_cache/", "dated audit folders", "original PDFs",
+    "_source_cache/", "_pagination_cache/", "_ocr_inputs/", "dated audit folders", "original PDFs and images",
     "Python source code", "temporary files", "backups", "audit reports",
     "SQLite databases", "application installers",
 ]
@@ -92,6 +92,8 @@ def previous_release(release_dir, release_date):
 def release_readme(release_date, manifest):
     counts, pagination = manifest["counts"], manifest["pagination"]
     coverage = pagination["coverage"]
+    source_units = ("source units (PDF pages and standalone images)"
+                    if manifest.get("source_policy", {}).get("supplied_pdfs_only") is False else "PDF file pages")
     return f"""# Christian Theology Knowledge Base Release
 
 Release packaging date: {release_date}
@@ -100,7 +102,7 @@ Evidence snapshot generated at: {manifest['generated_at']}
 This data-only archive contains the complete generated KB bundle: primary,
 extended, and archival evidence; page and section metadata; author attribution;
 Scripture and term concordances; source registries; and cross-book links.
-It covers {counts['sources']:,} sources and {counts['pages']:,} PDF file pages.
+It covers {counts['sources']:,} sources and {counts['pages']:,} {source_units}.
 
 ## Extraction and use
 
@@ -150,7 +152,7 @@ does not replace the evidence-generation timestamp. The accompanying release
 manifest records comparisons with the previous local release, including any
 explicitly authorized data changes.
 
-Original PDFs, Python source, private caches, backups, audit reports, temporary
+Original PDFs and images, Python source, private caches, backups, audit reports, temporary
 files, SQLite databases, and application installers are excluded.
 
 ## Rights
@@ -213,10 +215,15 @@ with contextlib.redirect_stdout(capture):
     result = search_kb.main(['--term', term, '--layer', 'all', '--role', 'all', '--limit', '1', '--jsonl'])
 rows = [json.loads(line) for line in capture.getvalue().splitlines() if line.strip()]
 assert result == 0 and rows and rows[0].get('evidence_id')
-assert rows[0].get('page_locations')
-for location in rows[0]['page_locations']:
-    assert isinstance(location['pdf_page_number'], int)
-print(json.dumps({'term': term, 'evidence_id': rows[0]['evidence_id'], 'locations': len(rows[0]['page_locations'])}))
+hit = rows[0]
+if hit.get('source_format') == 'image':
+    assert hit['pdf_page_number'] is None and not hit['page_locations']
+    assert hit['native_locator']['kind'] == 'image' and hit['native_locator']['file']
+else:
+    assert hit['page_locations']
+    for location in hit['page_locations']:
+        assert isinstance(location['pdf_page_number'], int)
+print(json.dumps({'term': term, 'evidence_id': hit['evidence_id'], 'locations': len(hit['page_locations'])}))
 """
     result = subprocess.run([sys.executable, "-I", "-c", code, str(extraction_dir)],
                             cwd=extraction_dir.parent, capture_output=True, text=True,

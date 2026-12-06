@@ -13,6 +13,7 @@ release/
 # the builder/configuration project; large generated KB artifacts are released
 # separately.
 _source_cache/
+_ocr_inputs/
 _pagination_cache/
 christian_kb_page_locations.jsonl
 pagination_coverage.json

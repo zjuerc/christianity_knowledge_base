@@ -74,6 +74,30 @@ def read_json(path, default=None):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def source_registry_rows(kb_dir):
+    """Read every published source registry shard."""
+    kb_dir = Path(kb_dir)
+    manifest = read_json(kb_dir / "christian_kb_manifest.json", {})
+    registered = manifest.get("files", {}).get("source_registry")
+    names = registered if registered is not None else ["christian_kb_source_registry.jsonl"]
+    for name in names:
+        path = manifest_member_path(kb_dir, name)
+        if registered is not None and not path.is_file():
+            raise FileNotFoundError("Missing source registry shard: " + name)
+        yield from iter_jsonl(path)
+
+
+def manifest_member_path(kb_dir, name):
+    """Published KB shards are files directly under the KB directory."""
+    root = Path(kb_dir).resolve()
+    if not name or name in {".", ".."} or any(char in name for char in ("/", "\\", ":")):
+        raise ValueError("Invalid KB manifest member: " + repr(name))
+    path = root / name
+    if path.resolve().parent != root:
+        raise ValueError("KB manifest member resolves outside the bundle: " + name)
+    return path
+
+
 def context_excerpt(text, start, end, radius=220):
     left = max(0, start - radius)
     right = min(len(text), end + radius)
@@ -261,6 +285,9 @@ def raw_folder_text(path):
 
 
 def source_id_for(path):
+    if path.suffix.lower() != ".pdf":
+        identity = "/".join(raw_relative_parts(path))
+        return "IMAGE_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24].upper()
     folder = raw_folder_text(path)
     stem = path.stem.lower()
     if "ante-nicene" in folder:

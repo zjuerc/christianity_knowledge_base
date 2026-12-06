@@ -52,6 +52,12 @@ Search cross-book evidence:
 .\knowledge_base\search_kb.py --crossbook --term grace --authors "Augustine of Hippo" "Martin Luther"
 ```
 
+Cross-book filters resolve actual matching evidence, including later body or
+footnote occurrences when the stored source representative is in another role.
+`occurrence_count` has source scope; `crossbook_source_count` and
+`crossbook_occurrence_count` describe the complete stored aggregate, not the
+number of displayed results after filters or `--limit`.
+
 ## Clean Evidence Model
 
 Default results use `reader_text` from `body` evidence only. This removes:

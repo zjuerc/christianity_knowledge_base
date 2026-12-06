@@ -142,7 +142,8 @@ def classify_page(source_id, page_number, pdf_hash, width, height, lines, profil
 
 def active_sources(kb_dir, manifest):
     return [row for name in manifest["files"]["source_registry"]
-            for row in read_rows(Path(kb_dir) / name) if row.get("registry_status") == "active"]
+            for row in read_rows(Path(kb_dir) / name) if row.get("registry_status") == "active"
+            and row.get("source_format", "pdf") == "pdf"]
 
 
 def extension_info(path, sources):
@@ -378,6 +379,9 @@ def compact_labels(labels):
 def format_page_locations(row):
     # Kept dependency-free for the standalone KB CLI. The desktop consumer has
     # the same public JSON contract and tests compare both formatters.
+    if row.get("source_format") == "image":
+        locator = row.get("native_locator") or {}
+        return f"Image source: {locator.get('file') or row.get('pdf_file') or 'unavailable'}"
     locations = row.get("page_locations") or []
     pages = [item["pdf_page_number"] for item in locations] or evidence_pages(row)
     page_label = DISPLAY_LABELS["pdf_page_number"]["plural" if len(pages) > 1 else "singular"]

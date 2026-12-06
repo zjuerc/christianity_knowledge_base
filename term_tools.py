@@ -1063,7 +1063,8 @@ def anchor_matches(pattern, text):
 
 
 def attest_active_source_ids(selected_source_ids=None):
-    discovered = [kb.legacy.source_id_for(path) for path in kb.legacy.pdf_paths()]
+    discovered = [r["source_id"] for r in kb.legacy.source_registry_rows(kb.OUT_DIR)
+                  if r.get("registry_status", "active") == "active"]
     if selected_source_ids:
         selected = set(selected_source_ids)
         discovered = [source_id for source_id in discovered if source_id in selected]
@@ -1084,6 +1085,7 @@ def attest_anchors(
     anchor_by_printed = {row["anchor"].casefold(): row for row in anchors}
     pattern = compile_anchor_pattern(anchors)
     source_ids = attest_active_source_ids(selected_source_ids)
+    kb.require_cached_packages(source_ids)
     registered_terms = {row["lookup_form"] for row in kb.REGISTERED_TERM_ROWS}
     requested_terms = attest_requested_lookup_terms()
     stats_by_lookup = {}
@@ -1473,7 +1475,8 @@ def context_for(text, start, end, radius=120):
 
 
 def coverage_active_source_ids(selected_source_ids=None):
-    discovered = [kb.legacy.source_id_for(path) for path in kb.legacy.pdf_paths()]
+    discovered = [r["source_id"] for r in kb.legacy.source_registry_rows(kb.OUT_DIR)
+                  if r.get("registry_status", "active") == "active"]
     if selected_source_ids:
         selected = set(selected_source_ids)
         discovered = [source_id for source_id in discovered if source_id in selected]
@@ -1860,11 +1863,12 @@ def discover_coverage(
     weak_coverage_hit_threshold=2,
 ):
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     layers = tuple(layers)
     registered_terms = {row["lookup_form"] for row in kb.REGISTERED_TERM_ROWS}
     requested_terms = coverage_requested_lookup_terms()
     source_ids = coverage_active_source_ids(selected_source_ids)
+    kb.require_cached_packages(source_ids)
+    output_dir.mkdir(parents=True, exist_ok=True)
     anchors = load_coverage_active_anchors(anchor_path)
     anchors_by_tokens = {
         anchor.token_tuple: anchor
@@ -1895,7 +1899,7 @@ def discover_coverage(
             if layer not in layers:
                 continue
             page = pages[evidence["page_number"]]
-            text = page.get("original_text", "")[evidence["char_start"]:evidence["char_end"]]
+            text = kb.evidence_text(evidence)
             if not text.strip():
                 continue
 

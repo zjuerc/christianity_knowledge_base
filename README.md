@@ -19,6 +19,7 @@ large generated KB bundle and the original PDFs are distributed separately.
 Retained project files include:
 
 - `source_faithful_kb.py`: build, rebuild, validation, and term-registration engine.
+- `ocr_input.py`: validation and storage for saved OCR Workbench exports.
 - `search_kb.py`: literal search CLI for a downloaded/generated KB bundle.
 - `term_tools.py`: conservative term-discovery and coverage tools.
 - `kb_common.py`: shared paths, registries, JSONL helpers, and source utilities.
@@ -221,3 +222,28 @@ The public project must not contain local filesystem paths, personal email
 addresses, machine identifiers, original PDFs, source-audit caches, or dated
 development reports. Build and review outputs are reproducible from the
 supplied source corpus and are intentionally kept outside the public Git tree.
+
+## Import saved OCR
+
+Export a completed PDF or image run from OCR Workbench with `--output-format kb`.
+Keep `kb_builder/manifest.json` and its `pages.jsonl` together in any local
+folder. The original PDF or image belongs under the workspace's `raw_documents/`
+folder and must match the exported source hash.
+
+Check the export without writing to the KB:
+
+```powershell
+python source_faithful_kb.py --ocr-input "path/to/kb_builder/manifest.json" --check-ocr-input
+```
+
+Omit `--check-ocr-input` to import and build. Repeat `--ocr-input` for multiple
+exports. The builder uses OCR only for the covered PDF pages and uses the
+ordinary extraction for the rest. It remembers accepted inputs in the local,
+Git-ignored `_ocr_inputs/` folder, so the export folder can move after import.
+Standalone image results use an image locator. OCR text keeps machine provenance
+and review warnings.
+
+KB records use workspace-relative source names. The importer retains the OCR
+metadata used by the KB and rejects local paths in that metadata. The release
+does not include the managed OCR cache or full Workbench run folders. Review
+the source names and transcribed text before publishing newly imported data.

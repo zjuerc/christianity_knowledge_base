@@ -135,7 +135,7 @@ def load_manifest() -> dict:
 
 
 def manifest_paths(manifest: dict, key: str) -> list[Path]:
-    return [KB_DIR / name for name in manifest.get("files", {}).get(key, [])]
+    return [common.manifest_member_path(KB_DIR, name) for name in manifest.get("files", {}).get(key, [])]
 
 
 def load_sources(manifest: dict) -> dict[str, dict]:
@@ -146,8 +146,10 @@ def load_sources(manifest: dict) -> dict[str, dict]:
             if source_id:
                 sources[source_id] = dict(row)
 
-    csv_path = KB_DIR / "christian_kb_sources.csv"
-    if csv_path.exists():
+    csv_paths = manifest_paths(manifest, "sources") or [KB_DIR / "christian_kb_sources.csv"]
+    for csv_path in csv_paths:
+        if not csv_path.exists():
+            continue
         with csv_path.open("r", encoding="utf-8", newline="") as stream:
             for row in csv.DictReader(stream):
                 source_id = row.get("source_id")
@@ -407,6 +409,7 @@ def matching_concordance_locations(
                 item = dict(location)
                 item["source_id"] = row.get("source_id")
                 item["concordance_occurrence_count"] = row.get("occurrence_count", 0)
+                item["concordance_key"] = row.get("lookup_form", row.get("canonical_or_unresolved_key"))
                 locations.append(item)
     return locations, match_type, match_value
 
@@ -489,6 +492,11 @@ def result_from_evidence(
     outline_path = evidence.get("outline_path") or ""
     char_start = location.get("first_char_start", location.get("char_start"))
     page_number = location.get("page_number") or evidence.get("page_number")
+    source = sources.get(source_id, {})
+    source_format = evidence.get("source_format") or source.get("source_format") or "pdf"
+    native_locator = evidence.get("native_locator")
+    if source_format == "image":
+        native_locator = {"kind": "image", "file": source.get("source_file") or source_pdf(source_id, sources)}
     if args.raw and source_id and isinstance(page_number, int):
         snippet_text = raw_page_text(source_id, page_number, raw_cache)
     else:
@@ -497,6 +505,9 @@ def result_from_evidence(
         "source_id": source_id,
         "source_title": source_title(source_id, sources),
         "pdf_file": source_pdf(source_id, sources),
+        "source_format": source_format,
+        "native_locator": native_locator,
+        "pdf_page_number": page_number if source_format == "pdf" else None,
         "author": evidence.get("work_attributed_author") or "",
         "mentioned_authors": evidence.get("mentioned_authors", []),
         "page_number": page_number,
@@ -582,107 +593,78 @@ def search_crossbook(
 ) -> list[dict]:
     if not args.term and not args.scripture:
         die("--crossbook requires --term or --scripture")
-
-    if args.term:
-        expected_basis = "shared_literal_term"
-        match_type = "term"
-        match_value = display_text(args.term)
-    else:
-        expected_basis = "shared_explicit_scripture_reference"
-        match_type = "scripture"
-        match_value = display_text(args.scripture)
-    regex = compile_match_regex(match_type, match_value)
+    basis = "shared_literal_term" if args.term else "shared_explicit_scripture_reference"
+    match_type = "term" if args.term else "scripture"
+    match_value = display_text(args.term or args.scripture)
+    matches = []
+    candidates = set()
     authors = requested_authors(args)
-    requested_author_keys = {norm_text(author) for author in authors}
-    mentioned_authors = requested_mentioned_authors(args)
-    requested_mentioned_author_keys = {norm_text(author) for author in mentioned_authors}
-    raw_cache: dict[tuple[str, int], str] = {}
-
-    results = []
+    mentioned = requested_mentioned_authors(args)
     for path in manifest_paths(manifest, "crossbook_evidence"):
         for row in common.iter_jsonl(path):
-            if row.get("link_basis") != expected_basis:
+            if row.get("link_basis") != basis:
+                continue
+            row_authors = {norm_text(item.get("work_attributed_author")) for item in row.get("source_evidence", [])}
+            if not {norm_text(a) for a in authors}.issubset(row_authors):
                 continue
             if args.term and not row_matches_term(row, args.term):
                 continue
             if args.scripture and not row_matches_scripture(row, args.scripture):
                 continue
-
-            source_evidence = row.get("source_evidence", [])
-            row_author_keys = {
-                norm_text(item.get("work_attributed_author"))
-                for item in source_evidence
-                if item.get("work_attributed_author")
-            }
-            if requested_author_keys and not requested_author_keys.issubset(row_author_keys):
+            selected = [item for item in row.get("source_evidence", [])
+                        if (source_ids is None or item["source_id"] in source_ids or len(authors) > 1)
+                        and author_matches(item.get("work_attributed_author"), authors)]
+            if selected:
+                matches.append((row, selected))
+                candidates.update(item["source_id"] for item in selected)
+    if not candidates:
+        return []
+    # Stored aggregates have one representative per source. That first excerpt
+    # may be a footnote or front matter even when a later body match exists.
+    # Apply filters to actual occurrence destinations, not just that excerpt.
+    locations, _, _ = matching_concordance_locations(manifest, args, candidates)
+    include_notes = args.include_footnotes or args.role in {FOOTNOTE_ROLE, "all"}
+    evidence = load_evidence_by_id(selected_evidence_paths(manifest, args.layer, include_notes),
+                                   {loc["evidence_id"] for loc in locations})
+    aliases = (find_section_alias_paths(manifest, args.layer, args.section, candidates, include_notes)
+               if section_needs_alias_paths(args.section) else {})
+    eligible = {}
+    eligible_mentions = {}
+    for loc in locations:
+        item = evidence.get(loc["evidence_id"])
+        if not item or not role_matches(item, args) or not layer_matches(item, args):
+            continue
+        if not author_matches(item.get("work_attributed_author"), authors):
+            continue
+        if not mentioned_author_matches(item, mentioned) or not section_matches(item, args.section, aliases):
+            continue
+        key = (loc["concordance_key"], item["source_id"])
+        eligible.setdefault(key, (item, loc))
+        eligible_mentions.setdefault(key, set()).update(norm_text(a) for a in item.get("mentioned_authors", []))
+    results = []
+    raw_cache = {}
+    regex = compile_match_regex(match_type, match_value)
+    for aggregate, selected in matches:
+        resolved = [(source, eligible.get((aggregate["shared_value"], source["source_id"])))
+                    for source in selected]
+        resolved = [(source, pair) for source, pair in resolved if pair is not None]
+        # Requested authors qualify the shared aggregate, as before; source or
+        # section restrictions may intentionally display only one counterpart.
+        mention_keys = {norm_text(a) for source in aggregate.get("source_evidence", []) for a in source.get("mentioned_authors", [])}
+        for source, pair in resolved:
+            mention_keys.update(eligible_mentions.get((aggregate["shared_value"], source["source_id"]), set()))
+        if not {norm_text(a) for a in mentioned}.issubset(mention_keys):
+            continue
+        for source, (item, loc) in resolved:
+            if source_ids is not None and source["source_id"] not in source_ids:
                 continue
-            row_mentioned_author_keys = {
-                norm_text(author)
-                for item in source_evidence
-                for author in item.get("mentioned_authors", [])
-                if author
-            }
-            if requested_mentioned_author_keys and not requested_mentioned_author_keys.issubset(row_mentioned_author_keys):
-                continue
-
-            for item in source_evidence:
-                source_id = item.get("source_id")
-                if (item.get("text_role") or BODY_ROLE) not in wanted_roles(args):
-                    continue
-                if not layer_matches(item, args):
-                    continue
-                if source_ids is not None and source_id not in source_ids:
-                    continue
-                if authors and not author_matches(item.get("work_attributed_author"), authors):
-                    continue
-                if not mentioned_author_matches(item, mentioned_authors):
-                    continue
-                snippet_text = item.get("evidence_text", "")
-                if args.raw and source_id and isinstance(item.get("page_number"), int):
-                    snippet_text = raw_page_text(source_id, item["page_number"], raw_cache)
-                results.append(
-                    {
-                        "source_id": source_id,
-                        "source_title": source_title(source_id, sources),
-                        "pdf_file": source_pdf(source_id, sources),
-                        "author": item.get("work_attributed_author") or "",
-                        "mentioned_authors": item.get("mentioned_authors", []),
-                        "page_number": item.get("page_number"),
-                        "evidence_id": item.get("evidence_id"),
-                        "text_role": item.get("text_role") or BODY_ROLE,
-                        "snippet_text_source": "raw_page_text" if args.raw else "reader_text",
-                        "occurrence_count": item.get("occurrence_count", 1),
-                        "occurrence_scope": "source",
-                        "heading": "",
-                        "outline_path": "",
-                        "retrieval_layer": "crossbook",
-                        "match_type": match_type,
-                        "match_value": row.get("shared_value") or match_value,
-                        "section_filter": args.section or "",
-                        "snippet": make_snippet(snippet_text, regex),
-                        "crossbook_id": row.get("crossbook_id"),
-                        "crossbook_source_count": row.get("source_count"),
-                        "crossbook_occurrence_count": row.get("occurrence_count"),
-                    }
-                )
-    if args.section:
-        evidence_ids = {row.get("evidence_id") for row in results if row.get("evidence_id")}
-        include_footnotes = args.include_footnotes or args.role in {FOOTNOTE_ROLE, "all"}
-        evidence_lookup = load_evidence_by_id(selected_evidence_paths(manifest, "all", include_footnotes), evidence_ids)
-        section_alias_paths = (
-            find_section_alias_paths(manifest, "all", args.section, source_ids, include_footnotes)
-            if section_needs_alias_paths(args.section)
-            else {}
-        )
-        filtered = []
-        for row in results:
-            evidence = evidence_lookup.get(row.get("evidence_id"), {})
-            if not section_matches(evidence, args.section, section_alias_paths):
-                continue
-            row["heading"] = evidence.get("active_heading") or ""
-            row["outline_path"] = evidence.get("outline_path") or ""
-            filtered.append(row)
-        results = filtered
+            result = result_from_evidence(item, loc, sources, match_type,
+                                          aggregate["shared_value"], regex, args, raw_cache, args.section)
+            result.update(occurrence_count=source["occurrence_count"], occurrence_scope="source",
+                          retrieval_layer="crossbook", crossbook_id=aggregate["crossbook_id"],
+                          crossbook_source_count=aggregate["source_count"],
+                          crossbook_occurrence_count=aggregate["occurrence_count"])
+            results.append(result)
     return results
 
 
