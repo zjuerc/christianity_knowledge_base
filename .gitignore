@@ -15,6 +15,7 @@ release/
 _source_cache/
 _ocr_inputs/
 _pagination_cache/
+/_provenance/
 christian_kb_page_locations.jsonl
 pagination_coverage.json
 pagination_update_report.md
@@ -32,8 +33,11 @@ christian_kb_pages_*.jsonl
 christian_kb_scripture_concordance_*.jsonl
 christian_kb_sections_*.jsonl
 christian_kb_source_packages_manifest.jsonl
+/christian_kb_source_packages_manifest_*.jsonl
 christian_kb_source_registry.jsonl
+/christian_kb_source_registry_*.jsonl
 christian_kb_sources.csv
+/christian_kb_sources_*.csv
 christian_kb_term_catalog.jsonl
 christian_kb_term_concordance_*.jsonl
 attested_anchor_terms.*
